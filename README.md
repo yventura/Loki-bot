@@ -1,4 +1,4 @@
-# Ventura Bot
+# Loki Bot
 
 Base inicial do bot Discord, preparada para desenvolvimento local e futura migração para Linux/Oracle Cloud.
 
