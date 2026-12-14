@@ -1,0 +1,29 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+*.log
+logs/
+*.db
+*.sqlite
+*.sqlite3
+lavalink/*.jar
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Banco de dados e arquivos auxiliares
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.sqlite3-shm
+*.sqlite3-wal
+
+# Arquivos Java
+*.jar
