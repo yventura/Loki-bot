@@ -1,3 +1,4 @@
+
 import logging
 
 import discord
@@ -20,9 +21,8 @@ class VenturaBot(commands.Bot):
         intents.members = True
         intents.voice_states = True
 
-        # Não precisamos ler o conteúdo das mensagens
-        # nesta etapa do desenvolvimento.
-        intents.message_content = False
+        # Necessário para o sistema de XP e proteção contra flood.
+        intents.message_content = True
 
         super().__init__(
             command_prefix=commands.when_mentioned,
@@ -37,7 +37,7 @@ class VenturaBot(commands.Bot):
         # Inicializa o banco de dados.
         await self.db.initialize()
 
-        # Módulos do Ventura Bot.
+        # Módulos do LOKI.
         extensions = (
             "cogs.general",
             "cogs.live_manager",
@@ -47,6 +47,8 @@ class VenturaBot(commands.Bot):
             "cogs.quiz",
             "cogs.moderation",
             "cogs.informacao",
+            "cogs.temporary_rooms",
+            "cogs.welcome_manager",
         )
 
         for extension in extensions:
