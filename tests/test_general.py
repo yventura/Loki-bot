@@ -5,11 +5,10 @@ com facilidade (foi assim que o antigo /informacao sobreviveu no
 texto depois de removido). Estes testes comparam a lista do painel
 com os comandos que os cogs realmente registram.
 
-Divergências conhecidas em 2026-12-17 (bugs para Yuri decidir,
-documentados aqui para o teste avisar quando forem corrigidos):
-- o painel lista 6 comandos /gartic, mas o cog está desativado
-  em bot.py — são comandos fantasmas para o usuário;
-- /volume, /grave e /som existem e não aparecem no painel.
+Sem divergências conhecidas: em 2026-12-17 os comandos fantasmas
+do Gartic (cog desativado) saíram do painel e /volume, /grave e
+/som entraram na categoria Música. Qualquer divergência nova
+quebra estes testes.
 """
 
 import importlib
@@ -33,11 +32,8 @@ ENABLED_COGS = [
     "quest_manager", "rpg_manager",
 ]
 
-KNOWN_GHOSTS = {
-    "gartic start", "gartic pause", "gartic skip",
-    "gartic dica", "gartic imagem", "gartic encerrar",
-}
-KNOWN_MISSING = {"volume", "grave", "som"}
+KNOWN_GHOSTS = set()
+KNOWN_MISSING = set()
 
 
 def real_command_names():

@@ -51,12 +51,6 @@ class AjudaView(discord.ui.View):
                     ("`/previsao`", "Consulte uma previsão aleatória."),
                     ("`/procurado`", "Crie um cartaz de procurado."),
                     ("`/julgamento`", "Coloque alguém no tribunal do caos."),
-                    ("`/gartic start`", "Inicie uma partida de Gartic."),
-                    ("`/gartic pause`", "Pause ou retome a partida."),
-                    ("`/gartic skip`", "Pule a rodada atual."),
-                    ("`/gartic dica`", "Solicite uma dica da palavra."),
-                    ("`/gartic imagem`", "Cadastre uma imagem para o jogo."),
-                    ("`/gartic encerrar`", "Encerre a partida atual."),
                 ],
             },
             "Jornada do Caos": {
@@ -116,6 +110,9 @@ class AjudaView(discord.ui.View):
                     ("`/skip`", "Pule a música atual."),
                     ("`/pause`", "Pause ou retome a reprodução."),
                     ("`/stop`", "Encerre a reprodução."),
+                    ("`/volume`", "Ajuste o volume da música (0 a 200)."),
+                    ("`/grave`", "Gravezão: reforço de graves, de leve até absurdo."),
+                    ("`/som`", "Preset de som: normal, pro (masterizado) ou grave."),
                 ],
             },
             "Lives e Streamers": {
