@@ -1,6 +1,9 @@
-discord.py>=2.4,<3.0
+discord.py>=2.7,<3.0
 aiosqlite>=0.20,<1.0
 python-dotenv>=1.0,<2.0
-aiohttp>=3.9
+aiohttp>=3.9,<4.0
 wavelink>=3.5,<4.0
-
+# Voz: declarados explicitamente (nao usar discord.py[voice], que rebaixaria o PyNaCl).
+# O caminho atual e Lavalink via wavelink; estes protegem instalacao limpa/voz nativa.
+PyNaCl>=1.6,<2.0
+davey>=0.2,<0.3

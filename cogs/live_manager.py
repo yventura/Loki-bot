@@ -2,11 +2,10 @@
 import logging
 import os
 import re
+import sqlite3
 import time
-from pathlib import Path
 
 import aiohttp
-import aiosqlite
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -25,6 +24,22 @@ class TwitchAPI:
         self.client_secret = os.getenv("TWITCH_CLIENT_SECRET", "").strip()
         self.access_token = None
         self.token_expires_at = 0
+        self._session: aiohttp.ClientSession | None = None
+
+    def _get_session(self) -> aiohttp.ClientSession:
+        # Sessão única reaproveitada: evita handshake TLS novo
+        # a cada consulta à Twitch.
+        if self._session is None or self._session.closed:
+            timeout = aiohttp.ClientTimeout(total=15)
+            self._session = aiohttp.ClientSession(
+                timeout=timeout, trust_env=True
+            )
+        return self._session
+
+    async def close(self) -> None:
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
 
     @property
     def configured(self):
@@ -39,24 +54,22 @@ class TwitchAPI:
         if self.access_token and time.time() < self.token_expires_at - 60:
             return self.access_token
 
-        timeout = aiohttp.ClientTimeout(total=15)
+        session = self._get_session()
+        async with session.post(
+            TWITCH_TOKEN_URL,
+            data={
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+                "grant_type": "client_credentials",
+            },
+        ) as response:
 
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(
-                TWITCH_TOKEN_URL,
-                data={
-                    "client_id": self.client_id,
-                    "client_secret": self.client_secret,
-                    "grant_type": "client_credentials",
-                },
-            ) as response:
+            if response.status != 200:
+                raise RuntimeError(
+                    f"Falha na autenticação Twitch: HTTP {response.status}"
+                )
 
-                if response.status != 200:
-                    raise RuntimeError(
-                        f"Falha na autenticação Twitch: HTTP {response.status}"
-                    )
-
-                data = await response.json()
+            data = await response.json()
 
         self.access_token = data["access_token"]
         self.token_expires_at = time.time() + data["expires_in"]
@@ -71,27 +84,25 @@ class TwitchAPI:
             "Authorization": f"Bearer {token}",
         }
 
-        timeout = aiohttp.ClientTimeout(total=15)
+        session = self._get_session()
+        async with session.get(
+            f"{TWITCH_API_URL}/{endpoint}",
+            headers=headers,
+            params=params,
+        ) as response:
 
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(
-                f"{TWITCH_API_URL}/{endpoint}",
-                headers=headers,
-                params=params,
-            ) as response:
+            if response.status == 401:
+                self.access_token = None
+                raise RuntimeError(
+                    "Token Twitch inválido ou expirado."
+                )
 
-                if response.status == 401:
-                    self.access_token = None
-                    raise RuntimeError(
-                        "Token Twitch inválido ou expirado."
-                    )
+            if response.status != 200:
+                raise RuntimeError(
+                    f"Erro na API Twitch: HTTP {response.status}"
+                )
 
-                if response.status != 200:
-                    raise RuntimeError(
-                        f"Erro na API Twitch: HTTP {response.status}"
-                    )
-
-                return await response.json()
+            return await response.json()
 
     async def get_user(self, username):
         data = await self.request(
@@ -111,6 +122,42 @@ class TwitchAPI:
         streams = data.get("data", [])
         return streams[0] if streams else None
 
+    async def get_streams(self, logins):
+        """Consulta vários streamers de uma vez (batch da Helix).
+
+        Deduplica os logins (case-insensitive) e fatia em lotes de
+        100 — o máximo de ``user_login`` por requisição. As
+        requisições são sequenciais. Retorna
+        ``{login_lower: stream}`` só com quem está ao vivo; login
+        ausente no resultado = offline (inclui login inválido ou
+        renomeado, mesma semântica do ``get_stream`` individual).
+
+        Se um lote falhar, a exceção propaga: quem chama decide o
+        que fazer (o monitor pula o lote sem tratar como offline).
+        """
+        unique = []
+        seen = set()
+        for login in logins:
+            normalized = login.lower()
+            if normalized not in seen:
+                seen.add(normalized)
+                unique.append(normalized)
+
+        streams = {}
+        for start in range(0, len(unique), 100):
+            batch = unique[start:start + 100]
+            # Lista de tuplas: dict com lista NÃO codifica chaves
+            # repetidas no aiohttp/yarl. "first=100" é indispensável:
+            # sem ele a Helix devolve no máximo 20 streams e o resto
+            # pareceria offline.
+            params = [("user_login", login) for login in batch]
+            params.append(("first", 100))
+            data = await self.request("streams", params=params)
+            for stream in data.get("data", []):
+                streams[stream["user_login"].lower()] = stream
+
+        return streams
+
 
 class LiveManager(commands.Cog):
 
@@ -123,18 +170,15 @@ class LiveManager(commands.Cog):
         self.bot = bot
         self.twitch = TwitchAPI()
 
-        self.db_path = os.getenv(
-            "DATABASE_PATH",
-            "data/ventura.sqlite3"
-        )
-
         self.check_interval = max(
             30,
             int(os.getenv("LIVE_CHECK_INTERVAL", "60"))
         )
 
     async def cog_load(self):
-        await self.ensure_tables()
+        # Tabelas (tracked_streamers/guild_settings) já criadas por
+        # bot.db.initialize() antes do carregamento dos cogs; todas
+        # as consultas usam a conexão compartilhada bot.db.
         self.monitor_lives.change_interval(
             seconds=self.check_interval
         )
@@ -142,53 +186,17 @@ class LiveManager(commands.Cog):
 
     async def cog_unload(self):
         self.monitor_lives.cancel()
-
-    async def ensure_tables(self):
-        Path(self.db_path).parent.mkdir(
-            parents=True,
-            exist_ok=True
-        )
-
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS tracked_streamers (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    guild_id INTEGER NOT NULL,
-                    platform TEXT NOT NULL,
-                    username TEXT NOT NULL,
-                    display_name TEXT,
-                    alert_channel_id INTEGER,
-                    alert_role_id INTEGER,
-                    enabled INTEGER DEFAULT 1,
-                    last_live_id TEXT,
-                    UNIQUE(guild_id, platform, username)
-                )
-            """)
-
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS guild_settings (
-                    guild_id INTEGER PRIMARY KEY,
-                    live_alert_channel_id INTEGER,
-                    live_alert_role_id INTEGER
-                )
-            """)
-
-            await db.commit()
+        await self.twitch.close()
 
     async def get_default_settings(self, guild_id):
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-
-            cursor = await db.execute(
-                """
-                SELECT live_alert_channel_id, live_alert_role_id
-                FROM guild_settings
-                WHERE guild_id = ?
-                """,
-                (guild_id,)
-            )
-
-            return await cursor.fetchone()
+        return await self.bot.db.fetch_one(
+            """
+            SELECT live_alert_channel_id, live_alert_role_id
+            FROM guild_settings
+            WHERE guild_id = ?
+            """,
+            (guild_id,)
+        )
 
     # =====================================================
     # AUTOCOMPLETE DE STREAMERS
@@ -203,30 +211,25 @@ class LiveManager(commands.Cog):
         search = f"%{current.strip()}%"
 
         try:
-            async with aiosqlite.connect(self.db_path) as db:
-                db.row_factory = aiosqlite.Row
-
-                cursor = await db.execute(
-                    """
-                    SELECT username, display_name, enabled
-                    FROM tracked_streamers
-                    WHERE guild_id = ?
-                    AND platform = 'twitch'
-                    AND (
-                        username LIKE ?
-                        OR COALESCE(display_name, '') LIKE ?
-                    )
-                    ORDER BY enabled DESC, username ASC
-                    LIMIT 25
-                    """,
-                    (
-                        interaction.guild_id,
-                        search,
-                        search
-                    )
+            streamers = await self.bot.db.fetch_all(
+                """
+                SELECT username, display_name, enabled
+                FROM tracked_streamers
+                WHERE guild_id = ?
+                AND platform = 'twitch'
+                AND (
+                    username LIKE ?
+                    OR COALESCE(display_name, '') LIKE ?
                 )
-
-                streamers = await cursor.fetchall()
+                ORDER BY enabled DESC, username ASC
+                LIMIT 25
+                """,
+                (
+                    interaction.guild_id,
+                    search,
+                    search
+                )
+            )
 
             return [
                 app_commands.Choice(
@@ -252,6 +255,8 @@ class LiveManager(commands.Cog):
         name="adicionar",
         description="Adicionar streamer da Twitch."
     )
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(manage_guild=True)
     @app_commands.describe(
         usuario="Nome de usuário da Twitch.",
         canal="Canal que receberá os alertas. Opcional.",
@@ -301,39 +306,36 @@ class LiveManager(commands.Cog):
             )
             return
 
-        async with aiosqlite.connect(self.db_path) as db:
-            try:
-                await db.execute(
-                    """
-                    INSERT INTO tracked_streamers (
-                        guild_id,
-                        platform,
-                        username,
-                        display_name,
-                        alert_channel_id,
-                        alert_role_id,
-                        enabled,
-                        last_live_id
-                    )
-                    VALUES (?, 'twitch', ?, ?, ?, ?, 1, NULL)
-                    """,
-                    (
-                        interaction.guild_id,
-                        username,
-                        user["display_name"],
-                        canal.id if canal else None,
-                        cargo.id if cargo else None,
-                    )
+        try:
+            await self.bot.db.execute(
+                """
+                INSERT INTO tracked_streamers (
+                    guild_id,
+                    platform,
+                    username,
+                    display_name,
+                    alert_channel_id,
+                    alert_role_id,
+                    enabled,
+                    last_live_id
                 )
-
-                await db.commit()
-
-            except aiosqlite.IntegrityError:
-                await interaction.followup.send(
-                    "Esse streamer já está cadastrado neste servidor.",
-                    ephemeral=True
+                VALUES (?, 'twitch', ?, ?, ?, ?, 1, NULL)
+                """,
+                (
+                    interaction.guild_id,
+                    username,
+                    user["display_name"],
+                    canal.id if canal else None,
+                    cargo.id if cargo else None,
                 )
-                return
+            )
+
+        except sqlite3.IntegrityError:
+            await interaction.followup.send(
+                "Esse streamer já está cadastrado neste servidor.",
+                ephemeral=True
+            )
+            return
 
         await interaction.followup.send(
             f"Streamer **{user['display_name']}** adicionado ao monitoramento!",
@@ -348,6 +350,8 @@ class LiveManager(commands.Cog):
         name="remover",
         description="Remover streamer monitorado."
     )
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(manage_guild=True)
     async def remover(
         self,
         interaction: discord.Interaction,
@@ -357,19 +361,15 @@ class LiveManager(commands.Cog):
 
         username = usuario.strip().lower()
 
-        async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute(
-                """
-                DELETE FROM tracked_streamers
-                WHERE guild_id = ?
-                AND platform = 'twitch'
-                AND username = ?
-                """,
-                (interaction.guild_id, username)
-            )
-
-            await db.commit()
-            removed = cursor.rowcount
+        removed = await self.bot.db.execute(
+            """
+            DELETE FROM tracked_streamers
+            WHERE guild_id = ?
+            AND platform = 'twitch'
+            AND username = ?
+            """,
+            (interaction.guild_id, username)
+        )
 
         if removed:
             message = f"`{username}` removido do monitoramento."
@@ -400,24 +400,20 @@ class LiveManager(commands.Cog):
         name="listar",
         description="Listar streamers monitorados."
     )
+    @app_commands.guild_only()
     async def listar(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
 
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-
-            cursor = await db.execute(
-                """
-                SELECT username, display_name, enabled
-                FROM tracked_streamers
-                WHERE guild_id = ?
-                AND platform = 'twitch'
-                ORDER BY username
-                """,
-                (interaction.guild_id,)
-            )
-
-            streamers = await cursor.fetchall()
+        streamers = await self.bot.db.fetch_all(
+            """
+            SELECT username, display_name, enabled
+            FROM tracked_streamers
+            WHERE guild_id = ?
+            AND platform = 'twitch'
+            ORDER BY username
+            """,
+            (interaction.guild_id,)
+        )
 
         if not streamers:
             await interaction.followup.send(
@@ -456,6 +452,8 @@ class LiveManager(commands.Cog):
         name="configurar",
         description="Definir o canal e cargo padrão dos alertas."
     )
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(manage_guild=True)
     async def configurar(
         self,
         interaction: discord.Interaction,
@@ -464,27 +462,24 @@ class LiveManager(commands.Cog):
     ):
         await interaction.response.defer(ephemeral=True)
 
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                """
-                INSERT INTO guild_settings (
-                    guild_id,
-                    live_alert_channel_id,
-                    live_alert_role_id
-                )
-                VALUES (?, ?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET
-                    live_alert_channel_id = excluded.live_alert_channel_id,
-                    live_alert_role_id = excluded.live_alert_role_id
-                """,
-                (
-                    interaction.guild_id,
-                    canal.id,
-                    cargo.id if cargo else None
-                )
+        await self.bot.db.execute(
+            """
+            INSERT INTO guild_settings (
+                guild_id,
+                live_alert_channel_id,
+                live_alert_role_id
             )
-
-            await db.commit()
+            VALUES (?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                live_alert_channel_id = excluded.live_alert_channel_id,
+                live_alert_role_id = excluded.live_alert_role_id
+            """,
+            (
+                interaction.guild_id,
+                canal.id,
+                cargo.id if cargo else None
+            )
+        )
 
         await interaction.followup.send(
             f"Alertas configurados para {canal.mention}.",
@@ -499,6 +494,8 @@ class LiveManager(commands.Cog):
         name="testar",
         description="Enviar uma notificação de teste."
     )
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(manage_guild=True)
     async def testar(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
 
@@ -529,7 +526,7 @@ class LiveManager(commands.Cog):
 
         try:
             await channel.send(
-                f"{mention}🔴 **Notificação de teste do Ventura Bot!**\n"
+                f"{mention}🔴 **Notificação de teste do Loki Bot!**\n"
                 "O sistema de alertas está funcionando.",
                 allowed_mentions=discord.AllowedMentions(
                     roles=True,
@@ -622,7 +619,7 @@ class LiveManager(commands.Cog):
                     )
 
                 embed.set_footer(
-                    text="Ventura Bot • LIVE Manager"
+                    text="Loki Bot • Ventura Dev"
                 )
 
                 await interaction.followup.send(
@@ -668,7 +665,7 @@ class LiveManager(commands.Cog):
                 embed.set_image(url=thumbnail)
 
             embed.set_footer(
-                text="Ventura Bot • LIVE Manager"
+                text="Loki Bot • Ventura Dev"
             )
 
             await interaction.followup.send(
@@ -707,22 +704,22 @@ class LiveManager(commands.Cog):
         name="status",
         description="Verificar o estado do monitoramento."
     )
+    @app_commands.guild_only()
     async def status(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
 
-        async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute(
-                """
-                SELECT COUNT(*)
-                FROM tracked_streamers
-                WHERE guild_id = ?
-                AND platform = 'twitch'
-                AND enabled = 1
-                """,
-                (interaction.guild_id,)
-            )
+        row = await self.bot.db.fetch_one(
+            """
+            SELECT COUNT(*)
+            FROM tracked_streamers
+            WHERE guild_id = ?
+            AND platform = 'twitch'
+            AND enabled = 1
+            """,
+            (interaction.guild_id,)
+        )
 
-            total = (await cursor.fetchone())[0]
+        total = row[0]
 
         credentials = (
             "Configuradas" if self.twitch.configured
@@ -730,7 +727,7 @@ class LiveManager(commands.Cog):
         )
 
         embed = discord.Embed(
-            title="Ventura Bot | LIVE Manager",
+            title="Loki Bot | LIVE Manager",
             color=discord.Color.purple()
         )
 
@@ -766,23 +763,58 @@ class LiveManager(commands.Cog):
         if not self.twitch.configured:
             return
 
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
+        streamers = await self.bot.db.fetch_all(
+            """
+            SELECT *
+            FROM tracked_streamers
+            WHERE platform = 'twitch'
+            AND enabled = 1
+            """
+        )
 
-            cursor = await db.execute(
-                """
-                SELECT *
-                FROM tracked_streamers
-                WHERE platform = 'twitch'
-                AND enabled = 1
-                """
-            )
-
-            streamers = await cursor.fetchall()
-
+        # Logins únicos (o mesmo streamer em várias guilds entra uma
+        # vez só), consultados em lotes de 100 numa requisição cada.
+        logins = []
+        seen = set()
         for streamer in streamers:
+            login = streamer["username"].lower()
+            if login not in seen:
+                seen.add(login)
+                logins.append(login)
+
+        streams = {}
+        failed = set()
+        for start in range(0, len(logins), 100):
+            batch = logins[start:start + 100]
             try:
-                await self.check_streamer(streamer)
+                streams.update(
+                    await self.twitch.get_streams(batch)
+                )
+
+            except Exception:
+                # Falha do lote (429/500/timeout/...) NÃO é "todo
+                # mundo offline": pula o lote inteiro preservando o
+                # last_live_id de todos e segue para o próximo lote.
+                # Limpar last_live_id aqui causaria reanúncio em
+                # massa no ciclo seguinte.
+                logger.exception(
+                    "Erro ao consultar lote de %d streamers na "
+                    "Twitch; lote pulado neste ciclo.",
+                    len(batch)
+                )
+                failed.update(batch)
+
+        # Processa na ordem original das linhas; quem estava num
+        # lote que falhou é pulado sem tocar no last_live_id.
+        for streamer in streamers:
+            login = streamer["username"].lower()
+            if login in failed:
+                continue
+
+            try:
+                await self.check_streamer(
+                    streamer, streams.get(login)
+                )
 
             except Exception:
                 logger.exception(
@@ -798,11 +830,11 @@ class LiveManager(commands.Cog):
             seconds=self.check_interval
         )
 
-    async def check_streamer(self, streamer):
-        stream = await self.twitch.get_stream(
-            streamer["username"]
-        )
-
+    async def check_streamer(self, streamer, stream):
+        # ``stream`` já vem pronto da consulta em lote do
+        # monitor_lives (None = offline). Sem valor padrão de
+        # propósito: esquecer o argumento não pode virar "offline"
+        # e limpar o last_live_id.
         guild = self.bot.get_guild(
             streamer["guild_id"]
         )
@@ -895,7 +927,7 @@ class LiveManager(commands.Cog):
             )
 
         embed.set_footer(
-            text="Ventura Bot • LIVE Manager"
+            text="Loki Bot • Ventura Dev"
         )
 
         content = f"<@&{role_id}>" if role_id else None
@@ -924,24 +956,21 @@ class LiveManager(commands.Cog):
         username,
         live_id
     ):
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                """
-                UPDATE tracked_streamers
-                SET last_live_id = ?
-                WHERE guild_id = ?
-                AND platform = ?
-                AND username = ?
-                """,
-                (
-                    live_id,
-                    guild_id,
-                    platform,
-                    username
-                )
+        await self.bot.db.execute(
+            """
+            UPDATE tracked_streamers
+            SET last_live_id = ?
+            WHERE guild_id = ?
+            AND platform = ?
+            AND username = ?
+            """,
+            (
+                live_id,
+                guild_id,
+                platform,
+                username
             )
-
-            await db.commit()
+        )
 
 
 async def setup(bot):

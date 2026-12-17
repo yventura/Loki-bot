@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from config import settings
-from bot import VenturaBot
+from bot import LokiBot
 
 
 logging.basicConfig(
@@ -19,7 +19,7 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 
-logger = logging.getLogger("ventura")
+logger = logging.getLogger("loki")
 
 
 async def main():
@@ -29,7 +29,7 @@ async def main():
             "Verifique o arquivo .env."
         )
 
-    bot = VenturaBot()
+    bot = LokiBot()
 
     async with bot:
         await bot.start(settings.discord_token)
@@ -40,7 +40,7 @@ if __name__ == "__main__":
         asyncio.run(main())
 
     except KeyboardInterrupt:
-        logger.info("Ventura Bot encerrado pelo usuário.")
+        logger.info("Loki Bot encerrado pelo usuário.")
 
     except Exception:
-        logger.exception("Erro fatal ao iniciar o Ventura Bot.")
+        logger.exception("Erro fatal ao iniciar o Loki Bot.")

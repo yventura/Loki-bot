@@ -4,6 +4,7 @@ import logging
 import os
 from typing import Optional
 
+import aiohttp
 import discord
 import wavelink
 from discord import app_commands
@@ -20,8 +21,13 @@ class MusicPlayer(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.node: Optional[wavelink.Node] = None
+        # False até o nó Lavalink conectar (Fase 0.4): música
+        # indisponível não pode derrubar o restante do bot.
+        self.available = False
         self._stopping: set[int] = set()
         self._advance_locks: dict[int, asyncio.Lock] = {}
+        self._search_cache: dict[str, object] = {}
+        self._preset_applied: set[int] = set()
 
     async def cog_load(self) -> None:
         uri = os.getenv(
@@ -29,16 +35,28 @@ class MusicPlayer(commands.Cog):
             "http://127.0.0.1:2333"
         ).strip()
 
-        password = os.getenv(
-            "LAVALINK_PASSWORD",
-            "youshallnotpass"
-        ).strip()
+        # Sem senha fallback hardcoded (Fase 0.4): a senha vem
+        # sempre do .env. Sem ela, a música fica indisponível
+        # e o restante do bot sobe normalmente.
+        password = os.getenv("LAVALINK_PASSWORD", "").strip()
+
+        if not password:
+            logger.error(
+                "LAVALINK_PASSWORD não definida no .env; "
+                "música indisponível, restante do bot normal."
+            )
+            return
+
+        # trust_env: nó externo (https) sai pelo proxy do ambiente;
+        # nó local (127.0.0.1) continua direto via NO_PROXY.
+        session = aiohttp.ClientSession(trust_env=True)
 
         self.node = wavelink.Node(
-            identifier="ventura-local",
+            identifier="loki-node",
             uri=uri,
             password=password,
             client=self.bot,
+            session=session,
             retries=5,
         )
 
@@ -48,14 +66,19 @@ class MusicPlayer(commands.Cog):
                 client=self.bot
             )
 
+            self.available = True
             logger.info("Conexão com Lavalink iniciada: %s", uri)
 
         except Exception:
+            # Degradar, não derrubar (Fase 0.4): antes, o raise
+            # aqui derrubava o bot inteiro junto com a música.
+            self.available = False
             logger.exception(
-                "Não foi possível conectar ao Lavalink. "
-                "Confirme se o servidor está iniciado."
+                "Não foi possível conectar ao Lavalink (%s). "
+                "Música indisponível; restante do bot normal.",
+                uri
             )
-            raise
+            await session.close()
 
     async def cog_unload(self) -> None:
         try:
@@ -83,20 +106,45 @@ class MusicPlayer(commands.Cog):
 
         return pesquisa
 
+    async def _apply_pro_preset(self, player) -> None:
+        """Preset PRO como padrao de qualidade ao conectar."""
+        bands = [
+            {"band": b, "gain": g} for b, g in [
+                (0, 0.05), (1, 0.18), (2, 0.22), (3, 0.15), (4, 0.05),
+                (5, -0.08), (6, -0.06), (7, -0.02), (9, 0.04),
+                (10, 0.08), (11, 0.06), (12, 0.05), (13, 0.08), (14, 0.05),
+            ]
+        ]
+        filters = wavelink.Filters()
+        filters.equalizer.set(bands=bands)
+        await player.set_filters(filters)
+        await player.set_volume(100)
+
     async def _search_tracks(self, pesquisa: str):
         """
         Pesquisa por texto usando explicitamente YouTube Search.
         Links são enviados diretamente ao Lavalink/LavaSrc.
         """
+        key = pesquisa.strip().lower()
+        if key in self._search_cache:
+            return self._search_cache[key]
+
         if pesquisa.lower().startswith(
             ("https://", "http://", "spotify:")
         ):
-            return await wavelink.Playable.search(pesquisa)
+            result = await wavelink.Playable.search(pesquisa)
+        else:
+            result = await wavelink.Playable.search(
+                pesquisa,
+                source=wavelink.TrackSource.YouTube
+            )
 
-        return await wavelink.Playable.search(
-            pesquisa,
-            source=wavelink.TrackSource.YouTube
-        )
+        if result:
+            if len(self._search_cache) >= 50:
+                self._search_cache.pop(next(iter(self._search_cache)))
+            self._search_cache[key] = result
+
+        return result
 
     async def _get_player(
         self,
@@ -197,6 +245,14 @@ class MusicPlayer(commands.Cog):
 
         await interaction.response.defer(thinking=True)
 
+        if not self.available:
+            await interaction.followup.send(
+                "O servidor de áudio está indisponível no momento. "
+                "O restante do bot segue funcionando normalmente.",
+                ephemeral=True
+            )
+            return
+
         consulta = self._prepare_search(pesquisa)
 
         try:
@@ -211,7 +267,12 @@ class MusicPlayer(commands.Cog):
 
             logger.info("Pesquisa musical recebida: %s", consulta)
 
-            result = await self._search_tracks(consulta)
+            # Busca e entrada no canal de voz em paralelo:
+            # antes era sequencial e somava as duas latencias.
+            result, player = await asyncio.gather(
+                self._search_tracks(consulta),
+                self._get_player(interaction, connect=True),
+            )
 
         except wavelink.LavalinkLoadException:
             logger.warning(
@@ -254,15 +315,17 @@ class MusicPlayer(commands.Cog):
             )
             return
 
-        player = await self._get_player(
-            interaction,
-            connect=True
-        )
-
         if player is None:
             return
 
         guild_id = interaction.guild_id
+
+        if guild_id is not None and guild_id not in self._preset_applied:
+            self._preset_applied.add(guild_id)
+            try:
+                await self._apply_pro_preset(player)
+            except Exception:
+                logger.warning("Falha ao aplicar preset PRO padrao")
 
         if guild_id is None:
             return
@@ -399,6 +462,150 @@ class MusicPlayer(commands.Cog):
             )
 
     @app_commands.command(
+        name="volume",
+        description="Ajusta o volume da música (0 a 200, padrão 100)."
+    )
+    @app_commands.describe(nivel="Volume de 0 a 200")
+    async def volume(
+        self,
+        interaction: discord.Interaction,
+        nivel: app_commands.Range[int, 0, 200]
+    ) -> None:
+
+        await interaction.response.defer(thinking=True)
+
+        player = await self._get_player(
+            interaction,
+            connect=False
+        )
+
+        if player is None:
+            return
+
+        await player.set_volume(nivel)
+
+        await interaction.followup.send(
+            f"Volume ajustado para {nivel}%."
+        )
+
+    @app_commands.command(
+        name="grave",
+        description="Gravezão: reforço de graves de leve até absurdo."
+    )
+    @app_commands.describe(nivel="Intensidade do grave")
+    @app_commands.choices(nivel=[
+        app_commands.Choice(name="desligado", value="desligado"),
+        app_commands.Choice(name="leve", value="leve"),
+        app_commands.Choice(name="forte", value="forte"),
+        app_commands.Choice(name="absurdo", value="absurdo"),
+    ])
+    async def grave(
+        self,
+        interaction: discord.Interaction,
+        nivel: app_commands.Choice[str]
+    ) -> None:
+
+        await interaction.response.defer(thinking=True)
+
+        player = await self._get_player(
+            interaction,
+            connect=False
+        )
+
+        if player is None:
+            return
+
+        # Bandas 0-5 = graves/subgraves; ganho maximo 1.0 no Lavalink.
+        presets = {
+            "desligado": [],
+            "leve": [(0, 0.3), (1, 0.25), (2, 0.15)],
+            "forte": [(0, 0.7), (1, 0.6), (2, 0.45), (3, 0.25)],
+            "absurdo": [(0, 1.0), (1, 1.0), (2, 0.85), (3, 0.6), (4, 0.35), (5, 0.15)],
+        }
+
+        filters = wavelink.Filters()
+        bands = [
+            {"band": band, "gain": gain}
+            for band, gain in presets[nivel.value]
+        ]
+        if bands:
+            filters.equalizer.set(bands=bands)
+
+        await player.set_filters(filters)
+
+        if nivel.value == "absurdo":
+            await player.set_volume(130)
+            await interaction.followup.send(
+                "GRAVEZÃO ABSURDO ativado. Segura o fone, Yuri. 🔊💥"
+            )
+        elif nivel.value == "desligado":
+            await interaction.followup.send("Grave desligado, som normal.")
+        else:
+            await interaction.followup.send(
+                f"Grave {nivel.value} ativado."
+            )
+
+    @app_commands.command(
+        name="som",
+        description="Preset de som: normal, pro (masterizado) ou grave."
+    )
+    @app_commands.describe(preset="Preset de equalização")
+    @app_commands.choices(preset=[
+        app_commands.Choice(name="normal", value="normal"),
+        app_commands.Choice(name="pro", value="pro"),
+        app_commands.Choice(name="grave", value="grave"),
+    ])
+    async def som(
+        self,
+        interaction: discord.Interaction,
+        preset: app_commands.Choice[str]
+    ) -> None:
+
+        await interaction.response.defer(thinking=True)
+
+        player = await self._get_player(
+            interaction,
+            connect=False
+        )
+
+        if player is None:
+            return
+
+        # Bandas: 0=25Hz 1=40 2=63 3=100 4=160 5=250 6=400 7=630
+        # 8=1k 9=1.6k 10=2.5k 11=4k 12=6.3k 13=10k 14=16k
+        # Ganho 0.25 dobra a banda; pro usa ajustes cirurgicos.
+        presets = {
+            "normal": [],
+            "pro": [
+                (0, 0.05), (1, 0.18), (2, 0.22), (3, 0.15), (4, 0.05),
+                (5, -0.08), (6, -0.06), (7, -0.02), (9, 0.04),
+                (10, 0.08), (11, 0.06), (12, 0.05), (13, 0.08), (14, 0.05),
+            ],
+            "grave": [
+                (0, 0.20), (1, 0.18), (2, 0.15), (3, 0.10), (4, 0.05),
+                (5, -0.05), (6, -0.05),
+            ],
+        }
+
+        filters = wavelink.Filters()
+        bands = [
+            {"band": band, "gain": gain}
+            for band, gain in presets[preset.value]
+        ]
+        if bands:
+            filters.equalizer.set(bands=bands)
+
+        await player.set_filters(filters)
+        await player.set_volume(100)
+
+        messages = {
+            "normal": "Som normal, sem equalização.",
+            "pro": "Preset PRO ativado: grave com peso, sem lama, voz na frente. 🎧",
+            "grave": "Grave recalibrado ativado: peso sem distorcer. 🔊",
+        }
+        await interaction.followup.send(messages[preset.value])
+
+    @app_commands.command(
         name="stop",
         description="Encerra a reprodução, limpa a fila e desconecta o bot."
     )
@@ -426,6 +633,7 @@ class MusicPlayer(commands.Cog):
 
         try:
             player.queue.clear()
+            self._preset_applied.discard(guild_id)
             await player.disconnect()
 
         finally:

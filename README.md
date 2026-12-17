@@ -2,6 +2,8 @@
 
 Base inicial do bot Discord, preparada para desenvolvimento local e futura migração para Linux/Oracle Cloud.
 
+Desenvolvido por Ventura Dev.
+
 ## Requisitos
 
 - Python 3.11 ou superior (64 bits)

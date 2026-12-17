@@ -1,10 +1,53 @@
 
 import logging
+import string
 from datetime import datetime, timezone
 
 import discord
 from discord import app_commands
 from discord.ext import commands
+
+
+logger = logging.getLogger(__name__)
+
+# Placeholders aceitos nas mensagens personalizadas (Fase 0.3).
+ALLOWED_PLACEHOLDERS = {"membro", "nome", "servidor", "membros", "id"}
+
+DEFAULT_WELCOME_MESSAGE = (
+    "Sua chegada não passou despercebida, {membro}.\n"
+    "A partir de agora, você faz parte deste reino de caos."
+)
+DEFAULT_GOODBYE_MESSAGE = "**{nome}** deixou o Server do Caos."
+
+
+def validate_template(message: str):
+    """Retorna uma mensagem de erro se o template for inválido.
+
+    Sem isso, um placeholder errado (ex.: {usuario}) só quebrava
+    na hora de enviar a boas-vindas, em silêncio, para sempre.
+    """
+    try:
+        fields = [
+            field_name
+            for _, field_name, _, _ in string.Formatter().parse(message)
+            if field_name is not None
+        ]
+    except ValueError:
+        return (
+            "A mensagem tem chaves malformadas. Use apenas os "
+            "placeholders: {membro}, {nome}, {servidor}, "
+            "{membros} e {id}."
+        )
+
+    for field in fields:
+        # Rejeita {}, {0}, {membro.nome}, {membro[0]} etc.
+        if field not in ALLOWED_PLACEHOLDERS:
+            return (
+                f"O placeholder {{{field}}} não existe. Use apenas: "
+                "{membro}, {nome}, {servidor}, {membros} e {id}."
+            )
+
+    return None
 
 
 class WelcomeManager(commands.Cog):
@@ -93,6 +136,25 @@ class WelcomeManager(commands.Cog):
             membros=member.guild.member_count or 0,
             id=member.id
         )
+
+    def format_message_safe(
+        self,
+        message: str,
+        member: discord.Member,
+        fallback: str
+    ) -> str:
+        """Formata sem quebrar: template inválido (ex.: salvo antes
+        da validação) cai para a mensagem padrão em vez de matar
+        o listener de entrada/saída em silêncio."""
+        try:
+            return self.format_message(message, member)
+        except (KeyError, IndexError, ValueError, AttributeError):
+            logger.warning(
+                "Template de boas-vindas/despedida inválido na "
+                "guilda %s; usando mensagem padrão.",
+                member.guild.id
+            )
+            return self.format_message(fallback, member)
 
     def build_welcome_embed(
         self,
@@ -206,13 +268,12 @@ class WelcomeManager(commands.Cog):
         if not isinstance(channel, discord.TextChannel):
             return
 
-        message = settings["welcome_message"] or (
-            "Sua chegada não passou despercebida, {membro}.\n"
-            "A partir de agora, você faz parte deste reino de caos."
-        )
+        message = settings["welcome_message"] or DEFAULT_WELCOME_MESSAGE
 
         try:
-            formatted_message = self.format_message(message, member)
+            formatted_message = self.format_message_safe(
+                message, member, DEFAULT_WELCOME_MESSAGE
+            )
 
             await channel.send(
                 embed=self.build_welcome_embed(
@@ -244,12 +305,12 @@ class WelcomeManager(commands.Cog):
         if not isinstance(channel, discord.TextChannel):
             return
 
-        message = settings["goodbye_message"] or (
-            "**{nome}** deixou o Server do Caos."
-        )
+        message = settings["goodbye_message"] or DEFAULT_GOODBYE_MESSAGE
 
         try:
-            formatted_message = self.format_message(message, member)
+            formatted_message = self.format_message_safe(
+                message, member, DEFAULT_GOODBYE_MESSAGE
+            )
 
             await channel.send(
                 embed=self.build_goodbye_embed(
@@ -334,6 +395,14 @@ class WelcomeManager(commands.Cog):
             )
             return
 
+        template_error = validate_template(texto)
+        if template_error:
+            await interaction.response.send_message(
+                template_error,
+                ephemeral=True
+            )
+            return
+
         await self.update_setting(
             interaction.guild_id,
             "welcome_message",
@@ -361,6 +430,14 @@ class WelcomeManager(commands.Cog):
         if len(texto) > 1000:
             await interaction.response.send_message(
                 "A mensagem deve ter no máximo 1000 caracteres.",
+                ephemeral=True
+            )
+            return
+
+        template_error = validate_template(texto)
+        if template_error:
+            await interaction.response.send_message(
+                template_error,
                 ephemeral=True
             )
             return
@@ -505,15 +582,14 @@ class WelcomeManager(commands.Cog):
             )
             return
 
-        message = settings["welcome_message"] or (
-            "Sua chegada não passou despercebida, {membro}.\n"
-            "A partir de agora, você faz parte deste reino de caos."
-        )
+        message = settings["welcome_message"] or DEFAULT_WELCOME_MESSAGE
 
         await channel.send(
             embed=self.build_welcome_embed(
                 interaction.user,
-                self.format_message(message, interaction.user)
+                self.format_message_safe(
+                    message, interaction.user, DEFAULT_WELCOME_MESSAGE
+                )
             )
         )
 

@@ -19,6 +19,10 @@ class TemporaryRooms(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.guild_locks: dict[int, asyncio.Lock] = {}
+        # Caches: canal-gatilho por servidor e salas temporárias
+        # conhecidas, para não consultar o banco em todo evento de voz.
+        self._trigger_channels: dict[int, int | None] = {}
+        self._temp_room_ids: set[int] = set()
 
     def get_guild_lock(self, guild_id: int) -> asyncio.Lock:
         if guild_id not in self.guild_locks:
@@ -52,6 +56,7 @@ class TemporaryRooms(commands.Cog):
         """)
 
         for record in records:
+            self._temp_room_ids.add(record["channel_id"])
             guild = self.bot.get_guild(record["guild_id"])
 
             if guild is None:
@@ -60,10 +65,23 @@ class TemporaryRooms(commands.Cog):
             channel = guild.get_channel(record["channel_id"])
 
             if channel is None:
+                self._temp_room_ids.discard(record["channel_id"])
                 await self.bot.db.execute("""
                     DELETE FROM temp_voice_channels
                     WHERE channel_id = ?
                 """, (record["channel_id"],))
+
+    async def get_trigger_channel_id(self, guild_id: int) -> int | None:
+        if guild_id not in self._trigger_channels:
+            settings = await self.bot.db.fetch_one("""
+                SELECT trigger_channel_id
+                FROM temp_voice_settings
+                WHERE guild_id = ?
+            """, (guild_id,))
+            self._trigger_channels[guild_id] = (
+                settings["trigger_channel_id"] if settings else None
+            )
+        return self._trigger_channels[guild_id]
 
     @sala.command(
         name="configurar",
@@ -94,6 +112,7 @@ class TemporaryRooms(commands.Cog):
             canal.id,
             datetime.now(timezone.utc).isoformat()
         ))
+        self._trigger_channels[interaction.guild_id] = canal.id
 
         embed = discord.Embed(
             title="🔊 Sistema de Salas Configurado",
@@ -169,21 +188,15 @@ class TemporaryRooms(commands.Cog):
 
         guild = member.guild
 
-        if after.channel is not None:
-            settings = await self.bot.db.fetch_one("""
-                SELECT trigger_channel_id
-                FROM temp_voice_settings
-                WHERE guild_id = ?
-            """, (guild.id,))
+        # Mute/deafen e afins não mudam de canal: nada a fazer.
+        before_id = before.channel.id if before.channel else None
+        after_id = after.channel.id if after.channel else None
+        if before_id == after_id:
+            return
 
-            if (
-                settings
-                and after.channel.id == settings["trigger_channel_id"]
-                and (
-                    before.channel is None
-                    or before.channel.id != after.channel.id
-                )
-            ):
+        if after.channel is not None:
+            trigger_id = await self.get_trigger_channel_id(guild.id)
+            if trigger_id is not None and after.channel.id == trigger_id:
                 await self.create_temporary_room(member, after.channel)
 
         if before.channel is not None:
@@ -197,16 +210,9 @@ class TemporaryRooms(commands.Cog):
         guild = member.guild
 
         async with self.get_guild_lock(guild.id):
-            settings = await self.bot.db.fetch_one("""
-                SELECT trigger_channel_id
-                FROM temp_voice_settings
-                WHERE guild_id = ?
-            """, (guild.id,))
+            trigger_id = await self.get_trigger_channel_id(guild.id)
 
-            if not settings:
-                return
-
-            if settings["trigger_channel_id"] != trigger_channel.id:
+            if trigger_id != trigger_channel.id:
                 return
 
             if member.voice is None:
@@ -239,6 +245,7 @@ class TemporaryRooms(commands.Cog):
                     guild.id,
                     member.id
                 ))
+                self._temp_room_ids.add(room.id)
 
                 await member.move_to(
                     room,
@@ -292,6 +299,9 @@ class TemporaryRooms(commands.Cog):
         if channel.members:
             return
 
+        if channel.id not in self._temp_room_ids:
+            return
+
         async with self.get_guild_lock(channel.guild.id):
             record = await self.bot.db.fetch_one("""
                 SELECT channel_id
@@ -338,6 +348,7 @@ class TemporaryRooms(commands.Cog):
                 )
 
     async def remove_room_record(self, channel_id: int):
+        self._temp_room_ids.discard(channel_id)
         await self.bot.db.execute("""
             DELETE FROM temp_voice_channels
             WHERE channel_id = ?

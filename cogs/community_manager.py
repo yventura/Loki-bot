@@ -64,6 +64,27 @@ def get_rank_name(level: int) -> str:
     return "Aquele que Permanece"
 
 
+def rank_change(old_level: int, new_level: int) -> dict | None:
+    """Mudança de patente entre dois níveis, ou None.
+
+    Decisão do Yuri: subir de nível só é grande acontecimento
+    quando muda o título/patente (cruzou 11/22/33/44/55/66).
+    Level-up dentro da mesma patente é silêncio total.
+    """
+    if new_level <= old_level:
+        return None
+    old_rank = get_rank_name(old_level)
+    new_rank = get_rank_name(new_level)
+    if old_rank == new_rank:
+        return None
+    return {
+        "old_level": old_level,
+        "level": new_level,
+        "old_rank": old_rank,
+        "rank": new_rank,
+    }
+
+
 class FoundationInviteView(discord.ui.View):
     """View persistente: os custom_ids permitem restaurar os botões após reinício."""
 
@@ -95,6 +116,12 @@ class CommunityManager(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        # Caches em memória para evitar ida ao banco em toda mensagem.
+        # O banco continua sendo a fonte da verdade: os caches são
+        # preenchidos a partir dele e só filtram casos óbvios.
+        self._xp_last_award: dict[tuple[int, int], float] = {}
+        self._xp_recent_hashes: dict[tuple[int, int], list[str]] = {}
+        self._xp_channels: dict[int, set[int] | None] = {}
 
     async def cog_load(self) -> None:
         # As tabelas também são criadas no initialize do Database. Mantemos IF NOT EXISTS
@@ -289,22 +316,36 @@ class CommunityManager(commands.Cog):
         content_hash = hashlib.sha256(
             " ".join(message.content.lower().split()).encode("utf-8")
         ).hexdigest()
+        # Filtro rápido em memória: cooldown e conteúdo repetido
+        # nem chegam ao banco.
+        cache_key = (guild_id, user_id)
+        last_cached = self._xp_last_award.get(cache_key)
+        if last_cached is not None and now - last_cached < XP_COOLDOWN:
+            return
+        if content_hash in self._xp_recent_hashes.get(cache_key, []):
+            return
         db = self.bot.db
+        pending_rank_up: dict | None = None
         async with db.lock:
             try:
                 await db.connection.execute("BEGIN IMMEDIATE")
-                cursor = await db.connection.execute(
-                    "SELECT channel_id FROM xp_channels WHERE guild_id = ?", (guild_id,)
-                )
-                configured = await cursor.fetchall()
-                if configured:
+                if guild_id not in self._xp_channels:
                     cursor = await db.connection.execute(
-                        "SELECT 1 FROM xp_channels WHERE guild_id = ? AND channel_id = ? AND enabled = 1",
-                        (guild_id, channel_id),
+                        "SELECT channel_id, enabled FROM xp_channels WHERE guild_id = ?",
+                        (guild_id,),
                     )
-                    if not await cursor.fetchone():
-                        await db.connection.rollback()
-                        return
+                    rows = await cursor.fetchall()
+                    # None = nenhum canal configurado (XP liberado em todos).
+                    # Com canais cadastrados, só os habilitados ganham XP
+                    # (mesma semântica de antes, inclusive todos desativados).
+                    self._xp_channels[guild_id] = (
+                        {row["channel_id"] for row in rows if row["enabled"]}
+                        if rows else None
+                    )
+                allowed_channels = self._xp_channels[guild_id]
+                if allowed_channels is not None and channel_id not in allowed_channels:
+                    await db.connection.rollback()
+                    return
                 cursor = await db.connection.execute(
                     """SELECT last_award_at, daily_date, daily_xp, recent_hashes
                        FROM xp_message_activity WHERE guild_id = ? AND user_id = ?""",
@@ -320,6 +361,9 @@ class CommunityManager(commands.Cog):
                     recent_hashes = []
                 if daily_date != today:
                     daily_date, daily_xp = today, 0
+                # Alimenta os caches com o estado real do banco.
+                self._xp_last_award[cache_key] = last_award
+                self._xp_recent_hashes[cache_key] = list(recent_hashes)
                 if now - last_award < XP_COOLDOWN or content_hash in recent_hashes or daily_xp >= XP_DAILY_LIMIT:
                     await db.connection.rollback()
                     return
@@ -360,22 +404,39 @@ class CommunityManager(commands.Cog):
                     (guild_id, user_id, amount),
                 )
                 await db.connection.commit()
-                if new_level > calculate_level(new_total - amount):
-                    await self.notify_level_up(message, new_level)
+                self._xp_last_award[cache_key] = now
+                self._xp_recent_hashes[cache_key] = list(recent_hashes)
+                pending_rank_up = rank_change(
+                    calculate_level(new_total - amount), new_level
+                )
             except Exception:
                 await db.connection.rollback()
                 logger.exception("Erro ao conceder XP por mensagem.")
+        # Aviso fora da trava do banco: uma chamada HTTP lenta não
+        # segura mais as outras operações.
+        if pending_rank_up is not None:
+            await self.notify_rank_up(message, pending_rank_up)
 
-    async def notify_level_up(self, message: discord.Message, level: int) -> None:
+    async def notify_rank_up(
+        self, message: discord.Message, rank_up: dict
+    ) -> None:
+        """Avisa só a troca de patente; grande acontecimento fica."""
         embed = discord.Embed(
-            title="✨ Uma nova etapa na Jornada do Caos!",
-            description=f"{message.author.mention} alcançou o **nível {level}**!\nPatente: **{get_rank_name(level)}**",
+            title="✨ Nova patente na Jornada do Caos!",
+            description=(
+                f"{message.author.mention} alcançou o "
+                f"**nível {rank_up['level']}** e agora é "
+                f"**{rank_up['rank']}**!"
+            ),
             color=discord.Color.gold(),
         )
         try:
-            await message.channel.send(embed=embed, delete_after=20)
-        except discord.HTTPException:
-            logger.warning("Não foi possível enviar aviso de nível.")
+            await message.channel.send(embed=embed)
+        except Exception:
+            logger.warning(
+                "Não foi possível enviar aviso de patente.",
+                exc_info=True,
+            )
 
     @app_commands.command(name="perfil", description="Consulte seu progresso na Jornada do Caos.")
     @app_commands.guild_only()
@@ -443,6 +504,7 @@ class CommunityManager(commands.Cog):
                ON CONFLICT(guild_id, channel_id) DO UPDATE SET enabled = excluded.enabled""",
             (interaction.guild_id, canal.id, int(ativo)),
         )
+        self._xp_channels.pop(interaction.guild_id, None)
         status = "habilitado" if ativo else "desabilitado"
         await interaction.response.send_message(f"O ganho de XP foi **{status}** em {canal.mention}.", ephemeral=True)
 
